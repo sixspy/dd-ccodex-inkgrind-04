@@ -189,6 +189,34 @@ DDL_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS batch_archive_seals (
+        lot_id INTEGER PRIMARY KEY,
+        hue_l REAL,
+        hue_a REAL,
+        hue_b REAL,
+        sealed_at TEXT NOT NULL,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shadow_hue_reworks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        hue_l REAL NOT NULL,
+        hue_a REAL NOT NULL,
+        hue_b REAL NOT NULL,
+        target_l REAL,
+        target_a REAL,
+        target_b REAL,
+        delta_e REAL,
+        reason TEXT,
+        approved INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        approved_at TEXT,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_lots_column ON ink_lots(board_column);
     """,
     """
@@ -313,7 +341,22 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
                 now,
             ),
         )
-        lot_row = fetch_one(conn, "SELECT id FROM ink_lots WHERE lot_code=?", (lot["lot_code"],))
+        lot_row = fetch_one(conn, "SELECT * FROM ink_lots WHERE lot_code=?", (lot["lot_code"],))
+        if lot_row and lot.get("batch_archived"):
+            # 种子批已结档：落结档封口的正式色相点快照
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO batch_archive_seals(lot_id,hue_l,hue_a,hue_b,sealed_at)
+                VALUES(?,?,?,?,?)
+                """,
+                (
+                    lot_row["id"],
+                    lot_row["hue_l"],
+                    lot_row["hue_a"],
+                    lot_row["hue_b"],
+                    lot_row["updated_at"],
+                ),
+            )
         if lot_row and lot.get("swatch"):
             sw = lot["swatch"]
             conn.execute(
@@ -387,11 +430,31 @@ class Database:
     def __init__(self, path: str | None = None) -> None:
         self.path = path or DEFAULT_DB
         self._conn = connect(self.path)
+        self._write_lock = threading.RLock()
         ensure_bootstrap(self._conn)
 
     @property
     def conn(self) -> sqlite3.Connection:
         return self._conn
+
+    @contextmanager
+    def write_tx(self) -> Generator[sqlite3.Connection, None, None]:
+        """一笔串行化的写事务。
+
+        单进程内用 RLock 把共享连接上的写者排开；BEGIN IMMEDIATE 让跨进程写者
+        也排队。结档封口的读-校验-写整段在同一边界内，不会与另一支手改交错。
+        """
+        with self._write_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def close(self) -> None:
+        self._conn.close()
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:

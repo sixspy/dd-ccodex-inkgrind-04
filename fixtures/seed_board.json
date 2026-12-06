@@ -85,6 +85,10 @@
       "viscosity_pass": true,
       "release_stamped": true,
       "formula_locked": true,
+      "batch_archived": true,
+      "hue_l": 18.0,
+      "hue_a": 0.5,
+      "hue_b": -1.0,
       "priority": 10
     }
   ]

@@ -18,6 +18,9 @@
             </div>
             <button class="btn primary" @click="compare">提交比对</button>
             <p v-if="compareResult" class="lot-meta">ΔE {{ compareResult.delta_e?.toFixed(2) }} · {{ compareResult.approved ? '通过' : '未通过' }}</p>
+            <p v-if="compareResult && compareResult.mode === 'shadow'" class="lot-meta">
+              批已结档：本次改色只落影子重裁卷，正式色相点未改。
+            </p>
           </div>
           <div class="panel-card">
             <h3>配方锁定</h3>

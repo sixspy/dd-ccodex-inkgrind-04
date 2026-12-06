@@ -6,6 +6,7 @@
       <div class="panel-page">
         <h2 style="margin-top:0">可调度队列</h2>
         <p class="lot-meta">仅可调度栏批次出现在此；试磨批次禁止标可售色号。</p>
+        <p class="lot-meta">结档批次的色号与色相点只读，手改不会改写调度队列里的墨黑色号。</p>
         <table class="table-mini panel-card" style="display:block;overflow:auto">
           <thead>
             <tr><th>批号</th><th>色相</th><th>标签</th><th>优先级</th><th>操作</th></tr>

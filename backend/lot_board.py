@@ -53,6 +53,11 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "SELECT * FROM viscosity_readings WHERE lot_id=? ORDER BY id DESC LIMIT 3",
         (lot_id,),
     )
+    shadows = fetch_all(
+        conn,
+        "SELECT * FROM shadow_hue_reworks WHERE lot_id=? ORDER BY id",
+        (lot_id,),
+    )
     return {
         "id": lot["id"],
         "lot_code": lot["lot_code"],
@@ -76,6 +81,19 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "dispatch": disp,
         "recent_feeds": feeds,
         "recent_viscosity": visc,
+        "shadow_hues": [
+            {
+                "id": s["id"],
+                "hue_l": s["hue_l"],
+                "hue_a": s["hue_a"],
+                "hue_b": s["hue_b"],
+                "reason": s["reason"],
+                "approved": bool(s["approved"]),
+                "created_at": s["created_at"],
+                "approved_at": s["approved_at"],
+            }
+            for s in shadows
+        ],
         "created_at": lot["created_at"],
         "updated_at": lot["updated_at"],
     }
@@ -191,46 +209,51 @@ def advance_lot(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    current = lot["board_column"]
-    target = (body.target_column if body and body.target_column else None) or next_column(current)
-    if not target:
-        raise HTTPException(status_code=400, detail="已在最后一栏")
-    if target not in BOARD_COLUMNS:
-        raise HTTPException(status_code=400, detail="未知看板列")
-    # 只能前进一栏
-    if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
-        raise HTTPException(status_code=400, detail="只能移入下一栏")
-    try:
-        assert_fineness_before_release(lot, target)
-        if target in ("可调度",) and current == "已锁定配方":
-            assert_dual_stamp_on_release(lot)
-        if target == "已锁定配方" and not lot["formula_locked"]:
-            sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
-            if not sw or not sw.get("approved"):
-                raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
-    except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    now = _now()
-    db.conn.execute(
-        "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-        (target, now, lot_id),
-    )
-    if target == "可调度":
-        db.conn.execute(
-            "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
-            (lot_id,),
+    from backend.cut_stubs.batch_archive_hue_lock import seal_archive
+
+    # 结档封口与移栏押进同一数据库事务：自家读到封口为止，别的写者进不来
+    with db.write_tx() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        current = lot["board_column"]
+        target = (body.target_column if body and body.target_column else None) or next_column(current)
+        if not target:
+            raise HTTPException(status_code=400, detail="已在最后一栏")
+        if target not in BOARD_COLUMNS:
+            raise HTTPException(status_code=400, detail="未知看板列")
+        # 只能前进一栏
+        if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
+            raise HTTPException(status_code=400, detail="只能移入下一栏")
+        try:
+            assert_fineness_before_release(lot, target)
+            if target in ("可调度",) and current == "已锁定配方":
+                assert_dual_stamp_on_release(lot)
+            if target == "已锁定配方" and not lot["formula_locked"]:
+                sw = fetch_one(conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
+                if not sw or not sw.get("approved"):
+                    raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
+        except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        now = _now()
+        conn.execute(
+            "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
+            (target, now, lot_id),
         )
-    db.conn.execute(
-        """
-        INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
-        VALUES(?,?,?,?,?,?)
-        """,
-        (lot_id, current, target, user["username"], "看板移栏", now),
-    )
-    db.conn.commit()
+        if target == "可调度":
+            conn.execute(
+                "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
+                (lot_id,),
+            )
+            # 墨黑批次流到可调度即结档：同一事务里封住正式色相点
+            seal_archive(conn, lot, now)
+        conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (lot_id, current, target, user["username"], "看板移栏", now),
+        )
     return lot_card(db.conn, lot_id)
 
 
@@ -290,21 +313,22 @@ def patch_hue(
     from backend.cut_stubs.batch_archive_hue_lock import ArchivedHueError, assert_hue_editable_when_open
     from backend.cut_stubs.prelock_hue_edit import PrelockHueError, assert_hue_locked_when_formula_pending
 
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    try:
-        assert_hue_editable_when_open(lot)
-        assert_hue_locked_when_formula_pending(lot, editing=True)
-    except (ArchivedHueError, PrelockHueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (body.hue_l, body.hue_a, body.hue_b, _now(), lot_id),
-    )
-    db.conn.commit()
+    # 读-校验-写整段在同一写事务里；结档封口与手改不交错
+    with db.write_tx() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        try:
+            assert_hue_editable_when_open(lot)
+            assert_hue_locked_when_formula_pending(lot, editing=True)
+        except (ArchivedHueError, PrelockHueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        conn.execute(
+            """
+            UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
+            """,
+            (body.hue_l, body.hue_a, body.hue_b, _now(), lot_id),
+        )
     return lot_card(db.conn, lot_id)
 
 
@@ -323,3 +347,113 @@ def apply_release_stamp(
     )
     db.conn.commit()
     return lot_card(db.conn, lot_id)
+
+
+class ShadowHueBody(BaseModel):
+    hue_l: float
+    hue_a: float
+    hue_b: float
+    reason: str = Field(min_length=2, max_length=200)
+
+
+@router.post("/api/lots/{lot_id}/shadow-hue")
+def record_shadow_hue(
+    lot_id: int,
+    body: ShadowHueBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """乙路径：结档后的改色只写影子重裁卷，正式色相点零改。"""
+    with db.write_tx() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        if not lot["batch_archived"]:
+            # 口径不得混用：未结档仍走正式色相点手动修改
+            raise HTTPException(status_code=409, detail="批次未结档，不走影子重裁卷")
+        now = _now()
+        conn.execute(
+            """
+            INSERT INTO shadow_hue_reworks(lot_id,hue_l,hue_a,hue_b,reason,approved,created_at)
+            VALUES(?,?,?,?,?,0,?)
+            """,
+            (lot_id, body.hue_l, body.hue_a, body.hue_b, body.reason, now),
+        )
+        shadow_id = conn.execute(
+            "SELECT id FROM shadow_hue_reworks WHERE lot_id=? ORDER BY id DESC LIMIT 1",
+            (lot_id,),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (
+                lot_id,
+                lot["board_column"],
+                lot["board_column"],
+                user["username"],
+                "影子重裁卷落卷",
+                now,
+            ),
+        )
+    shadow = fetch_one(db.conn, "SELECT * FROM shadow_hue_reworks WHERE id=?", (shadow_id,))
+    return {"status": "shadow_recorded", "shadow": shadow, "approved": False}
+
+
+class ShadowApproveBody(BaseModel):
+    approve: bool = True
+
+
+@router.post("/api/lots/{lot_id}/shadow-hue/approve")
+def approve_shadow_hue(
+    lot_id: int,
+    body: ShadowApproveBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """乙路径：批准后原子升正，替换正式色相点。
+
+    批准与替换押进同一写事务；未批准仍留在影子卷。
+    """
+    with db.write_tx() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        shadow = fetch_one(
+            conn,
+            "SELECT * FROM shadow_hue_reworks WHERE lot_id=? AND approved=0 ORDER BY id DESC LIMIT 1",
+            (lot_id,),
+        )
+        if not shadow:
+            raise HTTPException(status_code=404, detail="无待批准的影子重裁卷")
+        if not body.approve:
+            return {"status": "kept_shadow", "shadow": shadow, "approved": False}
+        now = _now()
+        conn.execute(
+            """
+            UPDATE shadow_hue_reworks SET approved=1, approved_at=? WHERE id=?
+            """,
+            (now, shadow["id"]),
+        )
+        conn.execute(
+            """
+            UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
+            """,
+            (shadow["hue_l"], shadow["hue_a"], shadow["hue_b"], now, lot_id),
+        )
+        conn.execute(
+            """
+            UPDATE batch_archive_seals SET hue_l=?, hue_a=?, hue_b=?, sealed_at=? WHERE lot_id=?
+            """,
+            (shadow["hue_l"], shadow["hue_a"], shadow["hue_b"], now, lot_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (lot_id, lot["board_column"], lot["board_column"], user["username"], "影子升正", now),
+        )
+    shadow = fetch_one(db.conn, "SELECT * FROM shadow_hue_reworks WHERE id=?", (shadow["id"],))
+    return {"status": "promoted", "shadow": shadow, "approved": True}

@@ -67,6 +67,9 @@ def mark_retail(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
+    if lot["batch_archived"]:
+        # 结档批次的色号封口只读，防止改完色又去排产
+        raise HTTPException(status_code=422, detail="批已结档，禁止改写可售色号")
     try:
         assert_trial_not_marked_retail(lot, body.mark_retail)
     except TrialRetailError as exc:

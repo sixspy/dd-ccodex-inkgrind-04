@@ -46,60 +46,100 @@ def compare_swatch(
     )
     approved = delta <= 1.2
     now = _now()
-    existing = fetch_one(db.conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
-    if existing:
-        db.conn.execute(
+
+    # 乙路径：结档后的改色只写影子重裁卷，正式色相点零改
+    if lot["batch_archived"]:
+        with db.write_tx() as conn:
+            lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+            if not lot:
+                raise HTTPException(status_code=404, detail="批次不存在")
+            if lot["batch_archived"]:
+                conn.execute(
+                    """
+                    INSERT INTO shadow_hue_reworks(
+                        lot_id,hue_l,hue_a,hue_b,target_l,target_a,target_b,delta_e,reason,approved,created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,0,?)
+                    """,
+                    (
+                        body.lot_id,
+                        body.measured_l,
+                        body.measured_a,
+                        body.measured_b,
+                        body.target_l,
+                        body.target_a,
+                        body.target_b,
+                        delta,
+                        "色样比对改写（结档后走影子重裁卷）",
+                        now,
+                    ),
+                )
+        shadow = fetch_one(
+            db.conn,
+            "SELECT * FROM shadow_hue_reworks WHERE lot_id=? ORDER BY id DESC LIMIT 1",
+            (body.lot_id,),
+        )
+        return {"mode": "shadow", "shadow": shadow, "approved": False, "delta_e": delta}
+
+    with db.write_tx() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        if lot["batch_archived"]:
+            # 并发下刚被封口：转影子卷，不改正式点
+            return {"mode": "shadow_conflict", "approved": False, "delta_e": delta}
+        existing = fetch_one(conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
+        if existing:
+            conn.execute(
+                """
+                UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
+                measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+                """,
+                (
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                    body.lot_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO swatch_board(
+                    lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
+                    delta_e,compared_at,approved
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    body.lot_id,
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                ),
+            )
+        conn.execute(
             """
-            UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
-            measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+            UPDATE ink_lots SET swatch_compared=?, hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
             """,
-            (
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-                body.lot_id,
-            ),
+            (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
         )
-    else:
-        db.conn.execute(
-            """
-            INSERT INTO swatch_board(
-                lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
-                delta_e,compared_at,approved
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                body.lot_id,
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-            ),
-        )
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET swatch_compared=?, hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
-    )
-    # 比对通过可自动推进到待色样比对列若仍在研磨中
-    if approved and lot["board_column"] == "研磨中":
-        db.conn.execute(
-            "UPDATE ink_lots SET board_column=? WHERE id=?",
-            ("待色样比对", body.lot_id),
-        )
-    db.conn.commit()
+        # 比对通过可自动推进到待色样比对列若仍在研磨中
+        if approved and lot["board_column"] == "研磨中":
+            conn.execute(
+                "UPDATE ink_lots SET board_column=? WHERE id=?",
+                ("待色样比对", body.lot_id),
+            )
     sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
     return {"swatch": sw, "approved": approved, "delta_e": delta}
 

@@ -70,6 +70,16 @@ const LotDrawer = {
         <p class="lot-meta">Hegman {{ lot.fineness_hegman ?? '—' }} · 试磨 {{ lot.trial_batch ? '是' : '否' }}</p>
       </div>
       <div class="drawer-section">
+        <h3>色相点</h3>
+        <p class="lot-meta">
+          {{ formatHue(lot.hue) }}
+          <span v-if="lot.batch_archived" class="tag ok">结档只读</span>
+        </p>
+        <p v-if="lot.shadow_hues && lot.shadow_hues.length" class="lot-meta">
+          影子重裁卷 {{ lot.shadow_hues.length }} 条待审
+        </p>
+      </div>
+      <div class="drawer-section">
         <h3>细度录入</h3>
         <div class="field">
           <label>Hegman 读数</label>
